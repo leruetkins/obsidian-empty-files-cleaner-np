@@ -43,6 +43,7 @@ class EmptyFilesModal extends Modal {
   private activePreviewPath: string | null = null;
   private previewRequestId = 0;
   private isPreviewVisible = true;
+  private confirmingDelete = false;
   private pluginVersion: string;
 
   constructor(app: App, pluginVersion = "") {
@@ -58,7 +59,7 @@ class EmptyFilesModal extends Modal {
     contentEl.addClass("empty-files-modal-content");
 
     // Header
-    const header = contentEl.createEl("div", { cls: "ef-header" });
+    const header = contentEl.createDiv({ cls: "ef-header" });
     const versionSuffix = this.pluginVersion ? ` v${this.pluginVersion}` : "";
     header.createEl("h2", { text: `🗑️ Empty Files Cleaner NP${versionSuffix}` });
     const subtitleEl = header.createEl("p", {
@@ -67,7 +68,7 @@ class EmptyFilesModal extends Modal {
     });
 
     // Scanning indicator
-    const scanningEl = contentEl.createEl("div", {
+    const scanningEl = contentEl.createDiv({
       cls: "ef-scanning",
       text: "⏳ Scanning...",
     });
@@ -78,11 +79,11 @@ class EmptyFilesModal extends Modal {
 
     if (this.emptyFiles.length === 0) {
       subtitleEl.setText("Scan complete.");
-      contentEl.createEl("div", {
+      contentEl.createDiv({
         cls: "ef-empty-state",
         text: "✅ No empty files found! Your vault is clean.",
       });
-      const footer = contentEl.createEl("div", { cls: "ef-footer" });
+      const footer = contentEl.createDiv({ cls: "ef-footer" });
       const closeBtn = new ButtonComponent(footer)
         .setButtonText("Close")
         .setCta()
@@ -96,8 +97,8 @@ class EmptyFilesModal extends Modal {
     );
 
     // Stats bar
-    const statsBar = contentEl.createEl("div", { cls: "ef-stats" });
-    const countEl = statsBar.createEl("span", {
+    const statsBar = contentEl.createDiv({ cls: "ef-stats" });
+    const countEl = statsBar.createSpan({
       cls: "ef-count",
       text: `Found ${this.emptyFiles.length} empty file${
         this.emptyFiles.length !== 1 ? "s" : ""
@@ -110,11 +111,11 @@ class EmptyFilesModal extends Modal {
     });
 
     // Split layout: file list on the left, preview pane on the right
-    this.bodyContainer = contentEl.createEl("div", { cls: "ef-body" });
-    const listPane = this.bodyContainer.createEl("div", { cls: "ef-list-pane" });
+    this.bodyContainer = contentEl.createDiv({ cls: "ef-body" });
+    const listPane = this.bodyContainer.createDiv({ cls: "ef-list-pane" });
 
     // Select all controls
-    const controls = listPane.createEl("div", { cls: "ef-controls" });
+    const controls = listPane.createDiv({ cls: "ef-controls" });
 
     const selectAllBtn = controls.createEl("button", {
       cls: "ef-btn ef-btn-secondary",
@@ -127,19 +128,21 @@ class EmptyFilesModal extends Modal {
 
     selectAllBtn.addEventListener("click", () => {
       this.emptyFiles.forEach((f) => this.checkedFiles.add(f.path));
+      this.confirmingDelete = false;
       this.updateCheckboxes();
       this.updateDeleteButton();
     });
 
     deselectAllBtn.addEventListener("click", () => {
       this.checkedFiles.clear();
+      this.confirmingDelete = false;
       this.updateCheckboxes();
       this.updateDeleteButton();
     });
 
     // File list
-    this.listContainer = listPane.createEl("div", { cls: "ef-list" });
-    this.previewContainer = this.bodyContainer.createEl("div", {
+    this.listContainer = listPane.createDiv({ cls: "ef-list" });
+    this.previewContainer = this.bodyContainer.createDiv({
       cls: "ef-preview-pane",
     });
 
@@ -152,13 +155,13 @@ class EmptyFilesModal extends Modal {
     });
 
     // Footer with delete button
-    const footer = contentEl.createEl("div", { cls: "ef-footer" });
+    const footer = contentEl.createDiv({ cls: "ef-footer" });
 
     this.deleteBtn = footer.createEl("button", {
       cls: "ef-btn ef-btn-danger",
       attr: { id: "ef-delete-btn", disabled: "true" },
       text: "Delete selected (0)",
-    }) as HTMLButtonElement;
+    });
 
     const cancelBtn = footer.createEl("button", {
       cls: "ef-btn ef-btn-ghost",
@@ -167,9 +170,15 @@ class EmptyFilesModal extends Modal {
 
     cancelBtn.addEventListener("click", () => this.close());
 
-    this.deleteBtn.addEventListener("click", async () => {
+    this.deleteBtn.addEventListener("click", () => {
       if (this.checkedFiles.size === 0) return;
-      await this.deleteSelected(this.deleteBtn, countEl);
+      if (!this.confirmingDelete) {
+        this.confirmingDelete = true;
+        this.updateDeleteButton();
+        return;
+      }
+      this.confirmingDelete = false;
+      void this.deleteSelected(this.deleteBtn, countEl);
     });
   }
 
@@ -229,7 +238,7 @@ class EmptyFilesModal extends Modal {
     this.listContainer.empty();
 
     for (const file of this.emptyFiles) {
-      const item = this.listContainer.createEl("div", {
+      const item = this.listContainer.createDiv({
         cls: "ef-item",
         attr: { "data-path": file.path },
       });
@@ -241,7 +250,7 @@ class EmptyFilesModal extends Modal {
         type: "checkbox",
         cls: "ef-checkbox",
         attr: { "data-path": file.path },
-      }) as HTMLInputElement;
+      });
 
       checkbox.checked = this.checkedFiles.has(file.path);
 
@@ -251,16 +260,17 @@ class EmptyFilesModal extends Modal {
         } else {
           this.checkedFiles.delete(file.path);
         }
+        this.confirmingDelete = false;
         this.updateDeleteButton();
         this.selectPreviewFile(file);
       });
 
-      const info = item.createEl("div", { cls: "ef-item-info" });
-      info.createEl("span", { cls: "ef-item-name", text: file.basename });
-      info.createEl("span", { cls: "ef-item-path", text: file.path });
+      const info = item.createDiv({ cls: "ef-item-info" });
+      info.createSpan({ cls: "ef-item-name", text: file.basename });
+      info.createSpan({ cls: "ef-item-path", text: file.path });
 
       const sizeBytes = this.getFileByteSize(file);
-      item.createEl("span", {
+      item.createSpan({
         cls: "ef-item-size",
         text: this.formatByteSize(sizeBytes),
         attr: { "data-path": file.path },
@@ -318,11 +328,26 @@ class EmptyFilesModal extends Modal {
     if (typeof TextEncoder !== "undefined") {
       return new TextEncoder().encode(text).length;
     }
-    try {
-      return unescape(encodeURIComponent(text)).length;
-    } catch {
-      return text.length;
+    let bytes = 0;
+    for (let i = 0; i < text.length; i++) {
+      const code = text.charCodeAt(i);
+      if (code < 0x80) {
+        bytes += 1;
+      } else if (code < 0x800) {
+        bytes += 2;
+      } else if (code >= 0xd800 && code <= 0xdbff && i + 1 < text.length) {
+        const next = text.charCodeAt(i + 1);
+        if (next >= 0xdc00 && next <= 0xdfff) {
+          bytes += 4;
+          i++;
+        } else {
+          bytes += 3;
+        }
+      } else {
+        bytes += 3;
+      }
     }
+    return bytes;
   }
 
   private getFileByteSize(file: TFile): number {
@@ -350,19 +375,19 @@ class EmptyFilesModal extends Modal {
   ) {
     this.previewContainer.empty();
 
-    const header = this.previewContainer.createEl("div", {
+    const header = this.previewContainer.createDiv({
       cls: "ef-preview-header",
     });
-    const titleWrap = header.createEl("div", { cls: "ef-preview-title-wrap" });
-    titleWrap.createEl("div", {
+    const titleWrap = header.createDiv({ cls: "ef-preview-title-wrap" });
+    titleWrap.createDiv({
       cls: "ef-preview-eyebrow",
       text: "File preview",
     });
-    titleWrap.createEl("div", {
+    titleWrap.createDiv({
       cls: "ef-preview-title",
       text: file.name,
     });
-    titleWrap.createEl("div", {
+    titleWrap.createDiv({
       cls: "ef-preview-path",
       text: file.path !== file.name ? file.path : "Vault root",
     });
@@ -371,21 +396,23 @@ class EmptyFilesModal extends Modal {
       cls: "ef-btn ef-btn-secondary ef-preview-open-btn",
       text: "Open",
     });
-    openBtn.addEventListener("click", async () => {
-      await this.app.workspace.getLeaf(false).openFile(file);
-      this.close();
+    openBtn.addEventListener("click", () => {
+      void (async () => {
+        await this.app.workspace.getLeaf(false).openFile(file);
+        this.close();
+      })();
     });
 
-    const metaEl = this.previewContainer.createEl("div", {
+    const metaEl = this.previewContainer.createDiv({
       cls: "ef-preview-meta",
     });
-    const bodyEl = this.previewContainer.createEl("div", {
+    const bodyEl = this.previewContainer.createDiv({
       cls: "ef-preview-body",
     });
 
     if (hasError || content === null) {
       metaEl.setText("Error reading file");
-      bodyEl.createEl("div", {
+      bodyEl.createDiv({
         cls: "ef-preview-empty",
         text: "Could not read this file.",
       });
@@ -396,11 +423,11 @@ class EmptyFilesModal extends Modal {
     const sizeLabel = this.formatByteSize(bytes);
 
     if (content.length === 0) {
-      metaEl.createEl("span", {
+      metaEl.createSpan({
         cls: "ef-preview-badge ef-preview-badge--empty",
         text: `Empty · ${sizeLabel}`,
       });
-      bodyEl.createEl("div", {
+      bodyEl.createDiv({
         cls: "ef-preview-empty",
         text: "File is completely empty (0 bytes).",
       });
@@ -410,13 +437,13 @@ class EmptyFilesModal extends Modal {
     const lineCount = content.split(/\r\n|\r|\n/).length;
 
     if (content.trim() === "") {
-      metaEl.createEl("span", {
+      metaEl.createSpan({
         cls: "ef-preview-badge ef-preview-badge--whitespace",
         text: `Whitespace only · ${sizeLabel} · ${lineCount} line${
           lineCount !== 1 ? "s" : ""
         }`,
       });
-      bodyEl.createEl("div", {
+      bodyEl.createDiv({
         cls: "ef-preview-hint",
         text: "Showing whitespace characters (· space, → tab, ↵ newline):",
       });
@@ -427,7 +454,7 @@ class EmptyFilesModal extends Modal {
       return;
     }
 
-    metaEl.createEl("span", {
+    metaEl.createSpan({
       cls: "ef-preview-badge ef-preview-badge--nonempty",
       text: `Has content · ${sizeLabel} · ${lineCount} line${
         lineCount !== 1 ? "s" : ""
@@ -444,7 +471,7 @@ class EmptyFilesModal extends Modal {
 
     if (!file) {
       this.previewContainer.empty();
-      this.previewContainer.createEl("div", {
+      this.previewContainer.createDiv({
         cls: "ef-preview-empty",
         text: "Select a file on the left to preview its contents.",
       });
@@ -494,22 +521,28 @@ class EmptyFilesModal extends Modal {
     const btn = this.deleteBtn;
     if (!btn) return;
     const count = this.checkedFiles.size;
-    btn.textContent = `Delete selected (${count})`;
-    btn.disabled = count === 0;
-    btn.toggleClass("ef-btn-danger--active", count > 0);
+    if (count === 0) {
+      this.confirmingDelete = false;
+      btn.setText("Delete selected (0)");
+      btn.disabled = true;
+      btn.toggleClass("ef-btn-danger--active", false);
+      return;
+    }
+    btn.setText(
+      this.confirmingDelete
+        ? `Confirm move to trash (${count})?`
+        : `Delete selected (${count})`
+    );
+    btn.disabled = false;
+    btn.toggleClass("ef-btn-danger--active", true);
   }
 
   private async deleteSelected(
     deleteBtn: HTMLButtonElement,
     countEl: HTMLSpanElement
   ) {
-    const confirmed = confirm(
-      `Are you sure you want to permanently delete ${this.checkedFiles.size} file(s)? This cannot be undone.`
-    );
-    if (!confirmed) return;
-
     deleteBtn.disabled = true;
-    deleteBtn.textContent = "Deleting...";
+    deleteBtn.setText("Deleting...");
 
     let deleted = 0;
     const errors: string[] = [];
@@ -518,12 +551,12 @@ class EmptyFilesModal extends Modal {
       const file = this.app.vault.getAbstractFileByPath(path);
       if (file instanceof TFile) {
         try {
-          // Re-check content right before deleting: never delete a non-empty file
+          // Re-check content right before trashing: never delete a non-empty file
           const content = await this.app.vault.read(file);
           if (content.trim() !== "") continue;
-          await this.app.vault.delete(file);
+          await this.app.fileManager.trashFile(file);
           deleted++;
-        } catch (e) {
+        } catch {
           errors.push(path);
         }
       }
@@ -533,7 +566,9 @@ class EmptyFilesModal extends Modal {
       new Notice(`⚠️ Could not delete ${errors.length} file(s).`);
     }
 
-    new Notice(`✅ Deleted ${deleted} empty file${deleted !== 1 ? "s" : ""}.`);
+    new Notice(
+      `✅ Moved ${deleted} empty file${deleted !== 1 ? "s" : ""} to trash.`
+    );
 
     // Refresh the list without rescanning the vault
     const failed = new Set(errors);
