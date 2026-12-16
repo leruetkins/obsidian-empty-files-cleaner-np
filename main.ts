@@ -1,5 +1,6 @@
 import {
   App,
+  CachedMetadata,
   Modal,
   Notice,
   Plugin,
@@ -7,17 +8,25 @@ import {
   ButtonComponent,
 } from "obsidian";
 
+const READ_BATCH_SIZE = 32;
+declare const __PLUGIN_VERSION__: string | undefined;
+
 export default class EmptyFilesCleaner extends Plugin {
   async onload() {
+    const version =
+      (typeof __PLUGIN_VERSION__ !== "undefined" && __PLUGIN_VERSION__) ||
+      this.manifest?.version ||
+      "";
+
     this.addRibbonIcon("trash-2", "Find empty files", () => {
-      new EmptyFilesModal(this.app).open();
+      new EmptyFilesModal(this.app, version).open();
     });
 
     this.addCommand({
       id: "find-empty-files",
       name: "Find and delete empty files",
       callback: () => {
-        new EmptyFilesModal(this.app).open();
+        new EmptyFilesModal(this.app, version).open();
       },
     });
   }
@@ -26,21 +35,33 @@ export default class EmptyFilesCleaner extends Plugin {
 class EmptyFilesModal extends Modal {
   private emptyFiles: TFile[] = [];
   private checkedFiles: Set<string> = new Set();
+  private contentCache: Map<string, string> = new Map();
   private listContainer: HTMLElement;
+  private previewContainer: HTMLElement;
+  private bodyContainer: HTMLElement;
+  private deleteBtn: HTMLButtonElement;
+  private activePreviewPath: string | null = null;
+  private previewRequestId = 0;
+  private isPreviewVisible = true;
+  private pluginVersion: string;
 
-  constructor(app: App) {
+  constructor(app: App, pluginVersion = "") {
     super(app);
+    this.pluginVersion = pluginVersion;
   }
 
   async onOpen() {
-    const { contentEl } = this;
+    const { contentEl, modalEl } = this;
+    modalEl.addClass("empty-files-modal");
+    modalEl.removeClass("empty-files-modal--wide");
     contentEl.empty();
-    contentEl.addClass("empty-files-modal");
+    contentEl.addClass("empty-files-modal-content");
 
     // Header
     const header = contentEl.createEl("div", { cls: "ef-header" });
-    header.createEl("h2", { text: "🗑️ Empty Files Cleaner" });
-    header.createEl("p", {
+    const versionSuffix = this.pluginVersion ? ` v${this.pluginVersion}` : "";
+    header.createEl("h2", { text: `🗑️ Empty Files Cleaner NP${versionSuffix}` });
+    const subtitleEl = header.createEl("p", {
       text: "Scanning your vault for empty notes...",
       cls: "ef-subtitle",
     });
@@ -56,16 +77,23 @@ class EmptyFilesModal extends Modal {
     scanningEl.remove();
 
     if (this.emptyFiles.length === 0) {
+      subtitleEl.setText("Scan complete.");
       contentEl.createEl("div", {
         cls: "ef-empty-state",
         text: "✅ No empty files found! Your vault is clean.",
       });
-      new ButtonComponent(contentEl)
+      const footer = contentEl.createEl("div", { cls: "ef-footer" });
+      const closeBtn = new ButtonComponent(footer)
         .setButtonText("Close")
         .setCta()
         .onClick(() => this.close());
+      closeBtn.buttonEl.addClass("ef-btn");
       return;
     }
+
+    subtitleEl.setText(
+      "Click a file to preview it on the right, or check files to delete."
+    );
 
     // Stats bar
     const statsBar = contentEl.createEl("div", { cls: "ef-stats" });
@@ -75,9 +103,18 @@ class EmptyFilesModal extends Modal {
         this.emptyFiles.length !== 1 ? "s" : ""
       }`,
     });
+    const togglePreviewBtn = statsBar.createEl("button", {
+      cls: "ef-btn ef-btn-secondary ef-preview-toggle-btn",
+      text: "Hide preview",
+      attr: { "aria-pressed": "true" },
+    });
+
+    // Split layout: file list on the left, preview pane on the right
+    this.bodyContainer = contentEl.createEl("div", { cls: "ef-body" });
+    const listPane = this.bodyContainer.createEl("div", { cls: "ef-list-pane" });
 
     // Select all controls
-    const controls = contentEl.createEl("div", { cls: "ef-controls" });
+    const controls = listPane.createEl("div", { cls: "ef-controls" });
 
     const selectAllBtn = controls.createEl("button", {
       cls: "ef-btn ef-btn-secondary",
@@ -101,17 +138,27 @@ class EmptyFilesModal extends Modal {
     });
 
     // File list
-    this.listContainer = contentEl.createEl("div", { cls: "ef-list" });
+    this.listContainer = listPane.createEl("div", { cls: "ef-list" });
+    this.previewContainer = this.bodyContainer.createEl("div", {
+      cls: "ef-preview-pane",
+    });
+
+    this.activePreviewPath = this.emptyFiles[0].path;
     this.renderFileList();
+    this.setPreviewVisible(true, togglePreviewBtn);
+
+    togglePreviewBtn.addEventListener("click", () => {
+      this.setPreviewVisible(!this.isPreviewVisible, togglePreviewBtn);
+    });
 
     // Footer with delete button
     const footer = contentEl.createEl("div", { cls: "ef-footer" });
 
-    const deleteBtn = footer.createEl("button", {
+    this.deleteBtn = footer.createEl("button", {
       cls: "ef-btn ef-btn-danger",
       attr: { id: "ef-delete-btn", disabled: "true" },
       text: "Delete selected (0)",
-    });
+    }) as HTMLButtonElement;
 
     const cancelBtn = footer.createEl("button", {
       cls: "ef-btn ef-btn-ghost",
@@ -120,32 +167,75 @@ class EmptyFilesModal extends Modal {
 
     cancelBtn.addEventListener("click", () => this.close());
 
-    deleteBtn.addEventListener("click", async () => {
+    this.deleteBtn.addEventListener("click", async () => {
       if (this.checkedFiles.size === 0) return;
-      await this.deleteSelected(deleteBtn, countEl);
+      await this.deleteSelected(this.deleteBtn, countEl);
     });
+  }
+
+  private hasMetadataContent(cache: CachedMetadata | null): boolean {
+    if (!cache) return false;
+    return Boolean(
+      cache.sections?.length ||
+        cache.headings?.length ||
+        cache.links?.length ||
+        cache.embeds?.length ||
+        cache.tags?.length ||
+        cache.listItems?.length ||
+        cache.frontmatter
+    );
   }
 
   private async scanEmptyFiles() {
     const files = this.app.vault.getMarkdownFiles();
-    this.emptyFiles = [];
+    const candidates: TFile[] = [];
 
     for (const file of files) {
-      const content = await this.app.vault.read(file);
-      if (content.trim() === "") {
-        this.emptyFiles.push(file);
+      if (!this.hasMetadataContent(this.app.metadataCache.getFileCache(file))) {
+        candidates.push(file);
+      }
+    }
+
+    const emptyFiles: TFile[] = [];
+    this.contentCache.clear();
+
+    for (let i = 0; i < candidates.length; i += READ_BATCH_SIZE) {
+      const batch = candidates.slice(i, i + READ_BATCH_SIZE);
+      const results = await Promise.all(
+        batch.map(async (file) => {
+          try {
+            const content = await this.app.vault.read(file);
+            return content.trim() === "" ? { file, content } : null;
+          } catch {
+            return null;
+          }
+        })
+      );
+
+      for (const entry of results) {
+        if (entry) {
+          this.contentCache.set(entry.file.path, entry.content);
+          emptyFiles.push(entry.file);
+        }
       }
     }
 
     // Sort by path
-    this.emptyFiles.sort((a, b) => a.path.localeCompare(b.path));
+    emptyFiles.sort((a, b) => a.path.localeCompare(b.path));
+    this.emptyFiles = emptyFiles;
   }
 
   private renderFileList() {
     this.listContainer.empty();
 
     for (const file of this.emptyFiles) {
-      const item = this.listContainer.createEl("div", { cls: "ef-item" });
+      const item = this.listContainer.createEl("div", {
+        cls: "ef-item",
+        attr: { "data-path": file.path },
+      });
+      if (file.path === this.activePreviewPath) {
+        item.addClass("ef-item--active");
+      }
 
       const checkbox = item.createEl("input", {
         type: "checkbox",
@@ -162,19 +252,234 @@ class EmptyFilesModal extends Modal {
           this.checkedFiles.delete(file.path);
         }
         this.updateDeleteButton();
+        this.selectPreviewFile(file);
       });
 
       const info = item.createEl("div", { cls: "ef-item-info" });
       info.createEl("span", { cls: "ef-item-name", text: file.basename });
       info.createEl("span", { cls: "ef-item-path", text: file.path });
 
+      const sizeBytes = this.getFileByteSize(file);
+      item.createEl("span", {
+        cls: "ef-item-size",
+        text: this.formatByteSize(sizeBytes),
+        attr: { "data-path": file.path },
+      });
+
       item.addEventListener("click", (e) => {
         if ((e.target as HTMLElement).tagName !== "INPUT") {
-          checkbox.checked = !checkbox.checked;
-          checkbox.dispatchEvent(new Event("change"));
+          this.selectPreviewFile(file);
         }
       });
     }
+  }
+
+  private setPreviewVisible(visible: boolean, toggleBtn: HTMLButtonElement) {
+    this.isPreviewVisible = visible;
+    this.modalEl.toggleClass("empty-files-modal--wide", visible);
+    this.bodyContainer.toggleClass("ef-body--no-preview", !visible);
+    toggleBtn.setText(visible ? "Hide preview" : "Show preview");
+    toggleBtn.setAttr("aria-pressed", String(visible));
+
+    if (visible) {
+      const file =
+        this.emptyFiles.find((f) => f.path === this.activePreviewPath) ||
+        this.emptyFiles[0] ||
+        null;
+      void this.renderPreview(file);
+    }
+  }
+
+  private selectPreviewFile(file: TFile) {
+    if (this.activePreviewPath === file.path) return;
+    this.activePreviewPath = file.path;
+
+    const items = this.listContainer.querySelectorAll<HTMLElement>(".ef-item");
+    items.forEach((el) => {
+      el.toggleClass("ef-item--active", el.dataset.path === file.path);
+    });
+
+    if (this.isPreviewVisible) {
+      void this.renderPreview(file);
+    }
+  }
+
+  private formatWhitespacePreview(content: string): string {
+    return content
+      .replace(/ /g, "·")
+      .replace(/\t/g, "→   ")
+      .replace(/\r/g, "␍")
+      .replace(/\n/g, "↵\n")
+      .replace(/\u00A0/g, "⍽")
+      .replace(/\uFEFF/g, "[BOM]");
+  }
+
+  private getUtf8ByteLength(text: string): number {
+    if (typeof TextEncoder !== "undefined") {
+      return new TextEncoder().encode(text).length;
+    }
+    try {
+      return unescape(encodeURIComponent(text)).length;
+    } catch {
+      return text.length;
+    }
+  }
+
+  private getFileByteSize(file: TFile): number {
+    const cached = this.contentCache.get(file.path);
+    if (cached !== undefined) {
+      return this.getUtf8ByteLength(cached);
+    }
+    return file.stat?.size ?? 0;
+  }
+
+  private formatByteSize(bytes: number): string {
+    if (bytes < 1024) {
+      return `${bytes} B`;
+    }
+    if (bytes < 1024 * 1024) {
+      return `${(bytes / 1024).toFixed(1)} KB`;
+    }
+    return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  }
+
+  private buildPreviewContent(
+    file: TFile,
+    content: string | null,
+    hasError = false
+  ) {
+    this.previewContainer.empty();
+
+    const header = this.previewContainer.createEl("div", {
+      cls: "ef-preview-header",
+    });
+    const titleWrap = header.createEl("div", { cls: "ef-preview-title-wrap" });
+    titleWrap.createEl("div", {
+      cls: "ef-preview-eyebrow",
+      text: "File preview",
+    });
+    titleWrap.createEl("div", {
+      cls: "ef-preview-title",
+      text: file.name,
+    });
+    titleWrap.createEl("div", {
+      cls: "ef-preview-path",
+      text: file.path !== file.name ? file.path : "Vault root",
+    });
+
+    const openBtn = header.createEl("button", {
+      cls: "ef-btn ef-btn-secondary ef-preview-open-btn",
+      text: "Open",
+    });
+    openBtn.addEventListener("click", async () => {
+      await this.app.workspace.getLeaf(false).openFile(file);
+      this.close();
+    });
+
+    const metaEl = this.previewContainer.createEl("div", {
+      cls: "ef-preview-meta",
+    });
+    const bodyEl = this.previewContainer.createEl("div", {
+      cls: "ef-preview-body",
+    });
+
+    if (hasError || content === null) {
+      metaEl.setText("Error reading file");
+      bodyEl.createEl("div", {
+        cls: "ef-preview-empty",
+        text: "Could not read this file.",
+      });
+      return;
+    }
+
+    const bytes = this.getUtf8ByteLength(content);
+    const sizeLabel = this.formatByteSize(bytes);
+
+    if (content.length === 0) {
+      metaEl.createEl("span", {
+        cls: "ef-preview-badge ef-preview-badge--empty",
+        text: `Empty · ${sizeLabel}`,
+      });
+      bodyEl.createEl("div", {
+        cls: "ef-preview-empty",
+        text: "File is completely empty (0 bytes).",
+      });
+      return;
+    }
+
+    const lineCount = content.split(/\r\n|\r|\n/).length;
+
+    if (content.trim() === "") {
+      metaEl.createEl("span", {
+        cls: "ef-preview-badge ef-preview-badge--whitespace",
+        text: `Whitespace only · ${sizeLabel} · ${lineCount} line${
+          lineCount !== 1 ? "s" : ""
+        }`,
+      });
+      bodyEl.createEl("div", {
+        cls: "ef-preview-hint",
+        text: "Showing whitespace characters (· space, → tab, ↵ newline):",
+      });
+      bodyEl.createEl("pre", {
+        cls: "ef-preview-code ef-preview-whitespace",
+        text: this.formatWhitespacePreview(content),
+      });
+      return;
+    }
+
+    metaEl.createEl("span", {
+      cls: "ef-preview-badge ef-preview-badge--nonempty",
+      text: `Has content · ${sizeLabel} · ${lineCount} line${
+        lineCount !== 1 ? "s" : ""
+      }`,
+    });
+    bodyEl.createEl("pre", {
+      cls: "ef-preview-code",
+      text: content,
+    });
+  }
+
+  private async renderPreview(file: TFile | null) {
+    const requestId = ++this.previewRequestId;
+
+    if (!file) {
+      this.previewContainer.empty();
+      this.previewContainer.createEl("div", {
+        cls: "ef-preview-empty",
+        text: "Select a file on the left to preview its contents.",
+      });
+      return;
+    }
+
+    const cached = this.contentCache.get(file.path);
+    if (cached !== undefined) {
+      this.buildPreviewContent(file, cached);
+    }
+
+    try {
+      const fresh = await this.app.vault.read(file);
+      if (requestId !== this.previewRequestId) return;
+      if (fresh !== cached) {
+        this.contentCache.set(file.path, fresh);
+        this.updateListItemSize(file.path, this.getUtf8ByteLength(fresh));
+        this.buildPreviewContent(file, fresh);
+      }
+    } catch {
+      if (requestId !== this.previewRequestId) return;
+      if (cached === undefined) {
+        this.buildPreviewContent(file, null, true);
+      }
+    }
+  }
+
+  private updateListItemSize(filePath: string, bytes: number) {
+    const sizeEls =
+      this.listContainer.querySelectorAll<HTMLElement>(".ef-item-size");
+    sizeEls.forEach((el) => {
+      if (el.dataset.path === filePath) {
+        el.setText(this.formatByteSize(bytes));
+      }
+    });
   }
 
   private updateCheckboxes() {
@@ -186,7 +491,7 @@ class EmptyFilesModal extends Modal {
   }
 
   private updateDeleteButton() {
-    const btn = document.getElementById("ef-delete-btn") as HTMLButtonElement;
+    const btn = this.deleteBtn;
     if (!btn) return;
     const count = this.checkedFiles.size;
     btn.textContent = `Delete selected (${count})`;
@@ -213,6 +518,9 @@ class EmptyFilesModal extends Modal {
       const file = this.app.vault.getAbstractFileByPath(path);
       if (file instanceof TFile) {
         try {
+          // Re-check content right before deleting: never delete a non-empty file
+          const content = await this.app.vault.read(file);
+          if (content.trim() !== "") continue;
           await this.app.vault.delete(file);
           deleted++;
         } catch (e) {
@@ -227,22 +535,35 @@ class EmptyFilesModal extends Modal {
 
     new Notice(`✅ Deleted ${deleted} empty file${deleted !== 1 ? "s" : ""}.`);
 
-    // Refresh the list
+    // Refresh the list without rescanning the vault
+    const failed = new Set(errors);
+    this.emptyFiles = this.emptyFiles.filter(
+      (f) => !this.checkedFiles.has(f.path) || failed.has(f.path)
+    );
     this.checkedFiles.clear();
-    await this.scanEmptyFiles();
-    this.renderFileList();
-    countEl.textContent = `Found ${this.emptyFiles.length} empty file${
-      this.emptyFiles.length !== 1 ? "s" : ""
-    }`;
-    this.updateDeleteButton();
 
     if (this.emptyFiles.length === 0) {
       this.close();
       new Notice("✅ All selected empty files have been deleted!");
+      return;
     }
+
+    const nextPreview =
+      this.emptyFiles.find((f) => f.path === this.activePreviewPath) ||
+      this.emptyFiles[0];
+    this.activePreviewPath = nextPreview.path;
+    this.renderFileList();
+    if (this.isPreviewVisible) {
+      void this.renderPreview(nextPreview);
+    }
+    countEl.textContent = `Found ${this.emptyFiles.length} empty file${
+      this.emptyFiles.length !== 1 ? "s" : ""
+    }`;
+    this.updateDeleteButton();
   }
 
   onClose() {
+    this.contentCache.clear();
     this.contentEl.empty();
   }
 }
